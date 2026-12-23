@@ -117,7 +117,9 @@ def connect(path: str | None = None) -> sqlite3.Connection:
     # not guaranteed to land on the same worker thread. They are strictly
     # sequential, so one connection is still only ever used by one thread at a
     # time — the default guard rejects the handover rather than a real race.
-    conn = sqlite3.connect(path or DB_PATH, check_same_thread=False)
+    # timeout: writes queue for the lock (see begin_write), and a large import
+    # can hold it for a few seconds.
+    conn = sqlite3.connect(path or DB_PATH, check_same_thread=False, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
@@ -356,6 +358,19 @@ def snapshot(conn) -> dict:
     return data
 
 
+def begin_write(conn) -> None:
+    """Take the write lock now, before anything is read.
+
+    sqlite3 opens a transaction by itself only at the first INSERT, UPDATE or
+    DELETE. Everything read before that — the row being checked, the snapshot
+    for undo — could be out of date by the time it was acted on: a snapshot
+    could mix the plan before another request with the plan after it, which then
+    could not be put back.
+    """
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
 def checkpoint(conn, label: str, amend: bool = False) -> None:
     """Record the state *before* a change, so Ctrl+Z can put it back.
 
@@ -368,6 +383,7 @@ def checkpoint(conn, label: str, amend: bool = False) -> None:
     patch *and* a demand replacement, two requests for one button — without
     this, undoing that button would take two presses.
     """
+    begin_write(conn)
     if amend and conn.execute("SELECT 1 FROM undo_snapshot LIMIT 1").fetchone():
         return
     payload = json.dumps(snapshot(conn), separators=(",", ":"))
@@ -427,6 +443,7 @@ def undo_state(conn) -> dict:
 
 def undo(conn) -> str | None:
     """Restore the most recent snapshot. Returns its label, or None if empty."""
+    begin_write(conn)
     row = conn.execute(
         "SELECT id, label, payload FROM undo_snapshot ORDER BY id DESC LIMIT 1"
     ).fetchone()
@@ -463,11 +480,11 @@ def delete_all_initiatives(conn) -> None:
 
     Teams, supply and reserves stay: they describe the capacity a plan is laid
     over, and are the slow part to set up. This clears the work for a fresh
-    import without re-entering the organisation.
+    import without re-entering the organisation. The caller commits, so that
+    the checkpoint and the change it precedes land together.
     """
     conn.execute("DELETE FROM demand")
     conn.execute("DELETE FROM initiative")
-    conn.commit()
 
 
 def reset_to_empty(conn) -> None:
@@ -480,11 +497,11 @@ def reset_to_empty(conn) -> None:
     The `seeded` flag stays set, which is the whole point — an empty database
     that has been seeded before is a deliberate blank page, and the startup
     hook must leave it alone rather than helpfully restoring the fixture.
+    The caller commits.
     """
     for table in ("demand", "initiative", "reserve_line", "reserve", "supply", "team"):
         conn.execute(f"DELETE FROM {table}")
     set_setting(conn, "seeded", "1")
-    conn.commit()
 
 
 # --- seed --------------------------------------------------------------------

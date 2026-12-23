@@ -29,6 +29,7 @@ from __future__ import annotations
 import csv
 import io
 import re
+from collections import Counter
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
@@ -47,6 +48,11 @@ MAX_SPAN = 120  # months; demand offsets run 0-119
 MAX_NAME = 120
 MAX_REFERENCE = 60
 MAX_ROWS = 500
+MAX_COLUMNS = 2000  # a Jira export has hundreds; nothing has thousands
+MAX_NUMBER = 40  # characters in an FTE; "100.00" is six
+# Characters in one entry of a Team Capacity field that has no colon. A team's
+# name is at most 60, so anything longer is prose.
+MAX_BARE_ENTRY = 200
 
 
 def normalise(value: str | None) -> str:
@@ -60,12 +66,12 @@ def key(value: str | None) -> str:
 # A spreadsheet asked for a month will hand back a timestamp: "1/07/2026 0:00"
 # out of Excel, "2026-07-01T00:00:00" out of an issue tracker. Both forms are
 # matched here and reduced to their month.
-ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ].*)?$")
-SLASH_DATE_RE = re.compile(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:[T ].*)?$")
+ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ].*)?$", re.ASCII)
+SLASH_DATE_RE = re.compile(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:[T ].*)?$", re.ASCII)
 # Jira's own date format, "01/Jan/27 12:00 AM", before a spreadsheet rewrites
 # it. The month is a name, so a two-digit year is not ambiguous here as it is
 # in 1/2/27.
-NAMED_DATE_RE = re.compile(r"^(\d{1,2})[/ -]([A-Za-z]{3,9})[/ -](\d{2}|\d{4})(?:[T ].*)?$")
+NAMED_DATE_RE = re.compile(r"^(\d{1,2})[/ -]([A-Za-z]{3,9})[/ -](\d{2}|\d{4})(?:[T ].*)?$", re.ASCII)
 MONTH_NAMES = [
     "january", "february", "march", "april", "may", "june",
     "july", "august", "september", "october", "november", "december",
@@ -128,6 +134,8 @@ def parse_fte(text: str) -> int:
     import should never quietly store a number the file did not contain.
     """
     cleaned = normalise(text)
+    if len(cleaned) > MAX_NUMBER:
+        raise ValueError(f"{cleaned[:MAX_NUMBER]!r}... is not a number")
     try:
         amount = Decimal(cleaned)
     except InvalidOperation:
@@ -138,10 +146,11 @@ def parse_fte(text: str) -> int:
         raise ValueError(f"{cleaned} is negative")
     if amount.as_tuple().exponent < -2:
         raise ValueError(f"{cleaned} has more than two decimal places")
-    hundredths = int(amount.scaleb(2).to_integral_value())
-    if hundredths > MAX_FTE_H:
+    # Before it is made an integer: 1e999990 is eight characters here and a
+    # million digits there, which takes long enough to stop the whole server.
+    if amount > MAX_FTE_H // 100:
         raise ValueError(f"{cleaned} is above the maximum of {MAX_FTE_H / 100:.2f} FTE")
-    return hundredths
+    return int(amount.scaleb(2).to_integral_value())
 
 
 def parse(text: str, teams: list[dict]) -> tuple[list[dict], list[str]]:
@@ -164,7 +173,8 @@ def parse(text: str, teams: list[dict]) -> tuple[list[dict], list[str]]:
     # column heading. The API no longer lets that happen; a plan from before it
     # may still hold such a pair, and then the heading is refused rather than
     # handed to whichever of them happened to be read last.
-    ambiguous = {k for k in by_name if sum(key(t["name"]) == k for t in teams) > 1}
+    named = Counter(key(t["name"]) for t in teams)
+    ambiguous = {k for k, n in named.items() if n > 1}
     known = ", ".join(sorted(t["name"] for t in teams)) or "none — add a team first"
 
     # utf-8-sig: exports from Jira and Excel routinely carry a byte-order mark,
@@ -182,6 +192,9 @@ def parse(text: str, teams: list[dict]) -> tuple[list[dict], list[str]]:
     if not raw_rows:
         return [], ["The file is empty."]
 
+    if len(raw_rows[0]) > MAX_COLUMNS:
+        return [], [f"{len(raw_rows[0])} columns is more than the limit of {MAX_COLUMNS}."]
+
     headers = [normalise(h) for h in raw_rows[0]]
     lower = [h.lower() for h in headers]
     fields = [jira_field(h) for h in lower]
@@ -198,7 +211,8 @@ def parse(text: str, teams: list[dict]) -> tuple[list[dict], list[str]]:
         read = RESERVED | {CAPACITY}
         label = {c: headers[columns.index(c)] for c in read if c in columns}
 
-        duplicates = sorted({headers[i] for i, c in enumerate(columns) if c in read and columns.count(c) > 1})
+        times = Counter(columns)
+        duplicates = sorted({headers[i] for i, c in enumerate(columns) if c in read and times[c] > 1})
         if duplicates:
             errors.append(f"Duplicate columns: {', '.join(duplicates)}.")
 
@@ -224,7 +238,7 @@ def parse(text: str, teams: list[dict]) -> tuple[list[dict], list[str]]:
                 "where each team's FTE is read from. Add it to the export's columns."
             ]
 
-        duplicates = sorted({h for h in lower if lower.count(h) > 1 and h})
+        duplicates = sorted(h for h, n in Counter(lower).items() if n > 1 and h)
         if duplicates:
             errors.append(f"Duplicate columns: {', '.join(duplicates)}.")
 
@@ -410,7 +424,7 @@ CUSTOM_FIELD_RE = re.compile(r"^custom field \((.*)\)$")
 # writes the teams on one line; never on a comma, which would turn a decimal
 # comma's 0,5 into a silent 0.
 CAPACITY_SPLIT_RE = re.compile(r"[\r\n|;]")
-ENTRY_RE = re.compile(r"^([^:=]*?)\s*[:=]\s*(.*)$")
+ENTRY_RE = re.compile(r"[:=]")
 BARE_ENTRY_RE = re.compile(r"^(.*?[^\s\-–])\s*[-–]?\s*(\d*\.?\d+)\s*(?:fte)?$", re.IGNORECASE)
 NUMBER_RE = re.compile(r"^\d*\.?\d+$")
 FTE_UNIT_RE = re.compile(r"\s*fte$", re.IGNORECASE)
@@ -449,7 +463,8 @@ def parse_capacity(text: str, teams: list[dict]) -> tuple[dict[int, int], list[s
     # As in parse(): a name that could be either of two teams matches neither,
     # and is reported as unknown rather than guessed at.
     for table, ident in ((by_exact, key), (by_squash, squash)):
-        for shared in [k for k in table if sum(ident(t["name"]) == k for t in teams) > 1]:
+        times = Counter(ident(t["name"]) for t in teams)
+        for shared in [k for k in table if times[k] > 1]:
             del table[shared]
 
     def team_named(name: str) -> dict | None:
@@ -457,14 +472,19 @@ def parse_capacity(text: str, teams: list[dict]) -> tuple[dict[int, int], list[s
 
     demand: dict[int, int] = {}
     problems: list[str] = []
-    unknown: list[str] = []
+    unknown: dict[str, None] = {}  # in the order they were met
     given: set[int] = set()
 
     for segment in CAPACITY_SPLIT_RE.split(text or ""):
-        segment = segment.replace('"', "").strip()
-        entry = ENTRY_RE.match(segment)
+        # Runs of spaces go first, and the length is held to something a team's
+        # entry could be before BARE_ENTRY_RE sees it: that pattern retries from
+        # every position, so a long enough cell would hold up the whole server.
+        segment = " ".join(segment.replace('"', "").split())
+        entry = ENTRY_RE.search(segment)
         if entry:
-            name, value = entry.groups()
+            name, value = segment[:entry.start()].strip(), segment[entry.end():].strip()
+        elif len(segment) > MAX_BARE_ENTRY:
+            continue
         else:
             # "SOC 0.5" or "SOC - 0.5" with no colon: an entry only if it names
             # a team, since otherwise any sentence ending in a number would be.
@@ -480,8 +500,8 @@ def parse_capacity(text: str, teams: list[dict]) -> tuple[dict[int, int], list[s
 
         team = team_named(name)
         if team is None:
-            if NUMBER_RE.match(value) and Decimal(value) > 0 and name not in unknown:
-                unknown.append(name)
+            if len(value) <= MAX_NUMBER and NUMBER_RE.match(value) and Decimal(value) > 0:
+                unknown[name] = None
             continue
 
         if team["id"] in given:
@@ -499,7 +519,7 @@ def parse_capacity(text: str, teams: list[dict]) -> tuple[dict[int, int], list[s
         if fte_h:
             demand[team["id"]] = fte_h
 
-    return demand, problems, unknown
+    return demand, problems, list(unknown)
 
 
 # --- the demand-summary converter --------------------------------------------

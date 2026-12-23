@@ -15,7 +15,10 @@ from collections import defaultdict
 
 # Years 2000-2099. A plan has no business in year 0000, which the old `\d{4}`
 # let an import store, and a bound keeps month arithmetic inside real dates.
-MONTH_RE = re.compile(r"^20\d{2}-(0[1-9]|1[0-2])$")
+# Not `\d`, which also matches the digits of every other script: such a month
+# reads the same on screen and never compares equal to the one it looks like.
+MONTH_RE = re.compile(r"^20[0-9]{2}-(0[1-9]|1[0-2])\Z")
+LAST_MONTH = "2099-12"
 
 GREEN = "green"
 RED = "red"
@@ -26,6 +29,13 @@ ARCHIVED = "archived"
 NO_SUPPLY_DATA = "no_supply_data"
 OVER_ALLOCATED = "over_allocated"
 RESERVE_EXCEEDS_SUPPLY = "reserve_exceeds_supply"
+
+# How much of what is wrong is spelled out for one initiative: its first so many
+# short months, and the first so many holders of each. The counts are always
+# whole. Every short month names everything in its way, so without a limit a
+# file of a few kilobytes made every later click return tens of megabytes.
+MAX_SHORTFALLS = 60
+MAX_HOLDERS = 20
 
 # Why a bar cannot move later (its end_limit)
 CAPACITY = "capacity"
@@ -63,9 +73,13 @@ def month_name(month: str) -> str:
 
     Spelled out from a fixed list rather than strftime("%b"), which follows the
     server's locale, so a message says the same thing as the page it lands on.
+    Years past LAST_MONTH are named too: a plan saved before ends were held to it
+    can still have one, and a message about that has to be able to say so.
     """
-    index = month_index(month)
-    return f"{MONTH_NAMES[index % 12]} {index // 12}"
+    if not re.fullmatch(r"2[0-9]{3}-(0[1-9]|1[0-2])", month or ""):
+        raise ValueError(f"bad month: {month!r}")
+    year, mon = month.split("-")
+    return f"{MONTH_NAMES[int(mon) - 1]} {year}"
 
 
 # --- allocation --------------------------------------------------------------
@@ -164,15 +178,22 @@ def allocate(
             continue
 
         shortfalls = []
+        short_count = 0
+        short_teams = set()
         for (team, month), want in sorted(needs.items()):
             cell = cells.get((team, month))
             free = cell["free"] if cell else 0
             if want > free:
+                short_count += 1
+                short_teams.add(team)
+                if short_count > MAX_SHORTFALLS:
+                    continue
                 # Who already holds this cell's capacity. Initiatives are
                 # allocated in rank order, so at this point the cell's consumers
                 # are exactly the reserves plus the higher-ranked work that got
                 # in first — which is the answer to "why is this red". Copied,
                 # because the list keeps growing as lower-ranked work lands.
+                holders = cell["consumers"] if cell else []
                 shortfalls.append(
                     {
                         "team_id": team,
@@ -185,7 +206,8 @@ def allocate(
                         ),
                         "wanted": want,
                         "supply": cell["supply"] if cell else 0,
-                        "taken_by": [dict(c) for c in cell["consumers"]] if cell else [],
+                        "taken_by": [dict(c) for c in holders[:MAX_HOLDERS]],
+                        "taken_by_count": len(holders),
                     }
                 )
 
@@ -195,7 +217,8 @@ def allocate(
         # same base fit_hints builds for the drag shading, without running
         # the allocation again for every bar.
         results[initiative["id"]] = _outcome(
-            status, shortfalls, *_edges(initiative, lines, start, status, cells, cur)
+            status, shortfalls, *_edges(initiative, lines, start, status, cells, cur),
+            shortfall_count=short_count, shortfall_teams=sorted(short_teams),
         )
 
         # R4: all or nothing. A red initiative consumes zero everywhere.
@@ -242,10 +265,13 @@ def _window(supply, reserves, live, demand_by_initiative, cur, horizon_months):
     return sorted(i for i in indices if i >= cur)
 
 
-def _outcome(status, shortfalls=(), earliest_start=None, end_limit=None):
+def _outcome(status, shortfalls=(), earliest_start=None, end_limit=None,
+             shortfall_count=0, shortfall_teams=()):
     return {
         "status": status,
         "shortfalls": list(shortfalls),
+        "shortfall_count": shortfall_count,
+        "shortfall_teams": list(shortfall_teams),
         "earliest_start": earliest_start,
         "end_limit": end_limit,
     }

@@ -15,7 +15,8 @@ from datetime import date
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -45,6 +46,14 @@ def get_conn():
         conn.close()
 
 
+def get_write_conn(conn=Depends(get_conn)):
+    """For every handler that changes the plan. Requests that write run one at a
+    time, checks included, so what a handler checked is still true when it acts
+    on it. Closing without a commit — any refusal — rolls the whole thing back."""
+    db.begin_write(conn)
+    yield conn
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     conn = db.connect()
@@ -56,6 +65,7 @@ async def lifespan(_app: FastAPI):
         # the deploy-on-commit hook, is often within the minute.
         if not db.was_seeded(conn):
             db.seed_fixture(conn)
+            conn.commit()
     finally:
         conn.close()
     yield
@@ -67,10 +77,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="smolplan", lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
 
-# Host allowlist, cross-site write refusal and security headers. See guard.py.
-# A plan served to the rest of a network is reached by a name or an address the
-# defaults do not know, and SMOLPLAN_ALLOWED_HOSTS is where that is said.
-app.add_middleware(guard.Guard, hosts=guard.allowed_hosts("SMOLPLAN_ALLOWED_HOSTS"))
+app.add_exception_handler(RequestValidationError, guard.invalid_request)
 
 
 def bad(message: str):
@@ -141,6 +148,17 @@ def validate_end_month(start_month: str, end_month: str) -> int:
             f"{duration} months, more than the limit of {MAX_OFFSET + 1}."
         )
     return duration
+
+
+def validate_last_month(name: str, start_month: str, duration: int) -> None:
+    """An end month is always a month the plan can hold. Like the deadline,
+    checked on the result, because a start moved on its own carries the end."""
+    end = engine.month_add(start_month, duration - 1)
+    if end > engine.LAST_MONTH:
+        raise ValueError(
+            f"That would end {name} after {engine.month_name(engine.LAST_MONTH)}, "
+            "the last month a plan can hold."
+        )
 
 
 def validate_deadline_month(month: str | None) -> str | None:
@@ -311,6 +329,8 @@ def build_state(conn) -> dict:
                 ),
                 "status": outcome["status"],
                 "shortfalls": outcome["shortfalls"],
+                "shortfall_count": outcome["shortfall_count"],
+                "shortfall_teams": outcome["shortfall_teams"],
                 # Stored rather than read off the demand: an initiative can
                 # run for months in which it needs nobody.
                 "length": initiative["duration"],
@@ -359,6 +379,13 @@ def build_state(conn) -> dict:
     }
 
 
+def state_response(conn, **extra) -> JSONResponse:
+    """The plan as a response. It is plain dicts and lists already; returned as
+    a dict, FastAPI would walk and copy all of it first, which on a large plan
+    took three times as long as working the plan out."""
+    return JSONResponse({**build_state(conn), **extra})
+
+
 @app.get("/health")
 def health(conn=Depends(get_conn)):
     """Touches the database, so a container with an unreadable or unwritable
@@ -369,7 +396,7 @@ def health(conn=Depends(get_conn)):
 
 @app.get("/api/state")
 def read_state(conn=Depends(get_conn)):
-    return build_state(conn)
+    return state_response(conn)
 
 
 # --- teams -------------------------------------------------------------------
@@ -400,7 +427,7 @@ def _team_clash(conn, name: str, except_id: int | None = None) -> str | None:
 
 
 @app.post("/api/teams")
-def create_team(payload: TeamIn, conn=Depends(get_conn)):
+def create_team(payload: TeamIn, conn=Depends(get_write_conn)):
     name = guarded(clean_name, payload.name, "A team")
     clash = _team_clash(conn, name)
     if clash:
@@ -408,11 +435,11 @@ def create_team(payload: TeamIn, conn=Depends(get_conn)):
     db.checkpoint(conn, f"Added the team {name}.")
     conn.execute("INSERT INTO team (name) VALUES (?)", (name,))
     db.commit(conn)
-    return build_state(conn)
+    return state_response(conn)
 
 
 @app.patch("/api/teams/{team_id}")
-def rename_team(team_id: int, payload: TeamIn, conn=Depends(get_conn)):
+def rename_team(team_id: int, payload: TeamIn, conn=Depends(get_write_conn)):
     if not exists(conn, "team", team_id):
         missing("team")
     name = guarded(clean_name, payload.name, "A team")
@@ -422,17 +449,17 @@ def rename_team(team_id: int, payload: TeamIn, conn=Depends(get_conn)):
     db.checkpoint(conn, f"Renamed {_team_name(conn, team_id)} to {name}.")
     conn.execute("UPDATE team SET name = ? WHERE id = ?", (name, team_id))
     db.commit(conn)
-    return build_state(conn)
+    return state_response(conn)
 
 
 @app.delete("/api/teams/{team_id}")
-def delete_team(team_id: int, conn=Depends(get_conn)):
+def delete_team(team_id: int, conn=Depends(get_write_conn)):
     if not exists(conn, "team", team_id):
         missing("team")
     db.checkpoint(conn, f"Deleted the team {_team_name(conn, team_id)}.")
     conn.execute("DELETE FROM team WHERE id = ?", (team_id,))
     db.commit(conn)
-    return build_state(conn)
+    return state_response(conn)
 
 
 # --- supply and reserves -----------------------------------------------------
@@ -446,7 +473,7 @@ class FillIn(BaseModel):
 
 
 @app.put("/api/supply")
-def fill_supply(payload: FillIn, conn=Depends(get_conn)):
+def fill_supply(payload: FillIn, conn=Depends(get_write_conn)):
     months = guarded(validate_span, payload.from_month, payload.to_month)
     if payload.fte_h is not None:
         guarded(validate_fte, payload.fte_h)
@@ -465,7 +492,7 @@ def fill_supply(payload: FillIn, conn=Depends(get_conn)):
                 (payload.team_id, month, payload.fte_h),
             )
     db.commit(conn)
-    return build_state(conn)
+    return state_response(conn)
 
 
 class ReserveIn(BaseModel):
@@ -473,7 +500,7 @@ class ReserveIn(BaseModel):
 
 
 @app.post("/api/reserves")
-def create_reserve(payload: ReserveIn, conn=Depends(get_conn)):
+def create_reserve(payload: ReserveIn, conn=Depends(get_write_conn)):
     name = guarded(clean_name, payload.name, "A reserve")
     db.checkpoint(conn, f"Added the reserve {name}.")
     order = conn.execute(
@@ -483,21 +510,21 @@ def create_reserve(payload: ReserveIn, conn=Depends(get_conn)):
         "INSERT INTO reserve (name, sort_order) VALUES (?, ?)", (name, order)
     )
     db.commit(conn)
-    return build_state(conn)
+    return state_response(conn)
 
 
 @app.delete("/api/reserves/{reserve_id}")
-def delete_reserve(reserve_id: int, conn=Depends(get_conn)):
+def delete_reserve(reserve_id: int, conn=Depends(get_write_conn)):
     if not exists(conn, "reserve", reserve_id):
         missing("reserve")
     db.checkpoint(conn, f"Deleted the reserve {_reserve_name(conn, reserve_id)}.")
     conn.execute("DELETE FROM reserve WHERE id = ?", (reserve_id,))
     db.commit(conn)
-    return build_state(conn)
+    return state_response(conn)
 
 
 @app.put("/api/reserves/{reserve_id}/lines")
-def fill_reserve(reserve_id: int, payload: FillIn, conn=Depends(get_conn)):
+def fill_reserve(reserve_id: int, payload: FillIn, conn=Depends(get_write_conn)):
     months = guarded(validate_span, payload.from_month, payload.to_month)
     if payload.fte_h:
         guarded(validate_fte, payload.fte_h)
@@ -522,7 +549,7 @@ def fill_reserve(reserve_id: int, payload: FillIn, conn=Depends(get_conn)):
                 (reserve_id, payload.team_id, month, payload.fte_h),
             )
     db.commit(conn)
-    return build_state(conn)
+    return state_response(conn)
 
 
 # --- initiatives -------------------------------------------------------------
@@ -548,7 +575,7 @@ class InitiativePatch(BaseModel):
 
 
 @app.post("/api/initiatives")
-def create_initiative(payload: InitiativeIn, conn=Depends(get_conn)):
+def create_initiative(payload: InitiativeIn, conn=Depends(get_write_conn)):
     """Returns the new initiative's id as `created_id` beside the state, so the
     editor can send its demand to the row it made — not to the highest id in
     the plan, which with a second tab open may be someone else's."""
@@ -579,11 +606,11 @@ def create_initiative(payload: InitiativeIn, conn=Depends(get_conn)):
         ),
     ).lastrowid
     db.commit(conn)
-    return {**build_state(conn), "created_id": created_id}
+    return state_response(conn, created_id=created_id)
 
 
 @app.patch("/api/initiatives/{initiative_id}")
-def update_initiative(initiative_id: int, payload: InitiativePatch, conn=Depends(get_conn)):
+def update_initiative(initiative_id: int, payload: InitiativePatch, conn=Depends(get_write_conn)):
     if not exists(conn, "initiative", initiative_id):
         missing("initiative")
     row = conn.execute(
@@ -624,6 +651,7 @@ def update_initiative(initiative_id: int, payload: InitiativePatch, conn=Depends
     # brought in past the end are all the same breach.
     if fields.keys() & {"start_month", "end_month", "deadline_month"}:
         name = fields.get("name") or row["name"]
+        guarded(validate_last_month, name, start, duration)
         guarded(validate_deadline, name, start, duration, deadline)
 
     db.checkpoint(conn, _patch_label(row, fields))
@@ -659,11 +687,11 @@ def update_initiative(initiative_id: int, payload: InitiativePatch, conn=Depends
         "UPDATE initiative SET updated_at = ? WHERE id = ?", (db.now(), initiative_id)
     )
     db.commit(conn)
-    return build_state(conn)
+    return state_response(conn)
 
 
 @app.delete("/api/initiatives/{initiative_id}")
-def delete_initiative(initiative_id: int, conn=Depends(get_conn)):
+def delete_initiative(initiative_id: int, conn=Depends(get_write_conn)):
     if not exists(conn, "initiative", initiative_id):
         missing("initiative")
     db.checkpoint(conn, f"Deleted {_initiative_name(conn, initiative_id)}.")
@@ -674,17 +702,17 @@ def delete_initiative(initiative_id: int, conn=Depends(get_conn)):
     ]
     db.renumber_ranks(conn, remaining)
     db.commit(conn)
-    return build_state(conn)
+    return state_response(conn)
 
 
 @app.delete("/api/initiatives")
-def delete_all_initiatives(conn=Depends(get_conn)):
+def delete_all_initiatives(conn=Depends(get_write_conn)):
     """Clear the work but keep the capacity: teams, supply and reserves stay."""
     count = conn.execute("SELECT COUNT(*) AS n FROM initiative").fetchone()["n"]
     db.checkpoint(conn, f"Deleted all {count} initiative{'' if count == 1 else 's'}.")
     db.delete_all_initiatives(conn)
     db.commit(conn)
-    return build_state(conn)
+    return state_response(conn)
 
 
 class ReorderIn(BaseModel):
@@ -692,7 +720,7 @@ class ReorderIn(BaseModel):
 
 
 @app.post("/api/initiatives/reorder")
-def reorder(payload: ReorderIn, conn=Depends(get_conn)):
+def reorder(payload: ReorderIn, conn=Depends(get_write_conn)):
     known = {r["id"] for r in conn.execute("SELECT id FROM initiative").fetchall()}
     # The length too: [1, 1, 2, 3] is the right set, and ranked 2, 3, 4.
     if set(payload.ordered_ids) != known or len(payload.ordered_ids) != len(known):
@@ -700,7 +728,7 @@ def reorder(payload: ReorderIn, conn=Depends(get_conn)):
     db.checkpoint(conn, _reorder_label(conn, payload.ordered_ids))
     db.renumber_ranks(conn, payload.ordered_ids)
     db.commit(conn)
-    return build_state(conn)
+    return state_response(conn)
 
 
 class DemandLine(BaseModel):
@@ -715,7 +743,7 @@ class DemandIn(BaseModel):
 
 @app.put("/api/initiatives/{initiative_id}/demand")
 def replace_demand(
-    initiative_id: int, payload: DemandIn, amend: bool = False, conn=Depends(get_conn)
+    initiative_id: int, payload: DemandIn, amend: bool = False, conn=Depends(get_write_conn)
 ):
     """Replace an initiative's demand profile.
 
@@ -765,7 +793,7 @@ def replace_demand(
         "UPDATE initiative SET updated_at = ? WHERE id = ?", (db.now(), initiative_id)
     )
     db.commit(conn)
-    return build_state(conn)
+    return state_response(conn)
 
 
 @app.get("/api/initiatives/{initiative_id}/fit")
@@ -794,7 +822,7 @@ class SettingsIn(BaseModel):
 
 
 @app.put("/api/settings")
-def update_settings(payload: SettingsIn, conn=Depends(get_conn)):
+def update_settings(payload: SettingsIn, conn=Depends(get_write_conn)):
     db.checkpoint(conn, "Changed the settings.")
     if payload.horizon_months is not None:
         db.set_setting(conn, "horizon_months", str(payload.horizon_months))
@@ -803,7 +831,7 @@ def update_settings(payload: SettingsIn, conn=Depends(get_conn)):
             guarded(validate_month, payload.current_month)
         db.set_setting(conn, "current_month", payload.current_month)
     db.commit(conn)
-    return build_state(conn)
+    return state_response(conn)
 
 
 class ImportIn(BaseModel):
@@ -851,7 +879,7 @@ def _line_of(message: str) -> int:
 
 
 @app.post("/api/import")
-def import_csv(payload: ImportIn, conn=Depends(get_conn)):
+def import_csv(payload: ImportIn, conn=Depends(get_write_conn)):
     """Create or update initiatives from CSV, matching on Reference.
 
     All or nothing: the file is validated completely before anything is
@@ -959,10 +987,10 @@ def import_csv(payload: ImportIn, conn=Depends(get_conn)):
         for i in state["initiatives"]
         if i["id"] in before and before[i["id"]] != i["status"]
     ]
-    return {
+    return JSONResponse({
         **state,
         "import": {"created": created, "updated": updated, "changed": changed},
-    }
+    })
 
 
 class ConvertIn(BaseModel):
@@ -987,15 +1015,15 @@ def convert_summary(payload: ConvertIn, conn=Depends(get_conn)):
 
 
 @app.post("/api/seed")
-def reseed(conn=Depends(get_conn)):
+def reseed(conn=Depends(get_write_conn)):
     db.checkpoint(conn, "Reset to the fixture.")
     db.seed_fixture(conn)
     db.commit(conn)
-    return build_state(conn)
+    return state_response(conn)
 
 
 @app.post("/api/reset")
-def reset(conn=Depends(get_conn)):
+def reset(conn=Depends(get_write_conn)):
     """Empty the plan completely, for setting one up from scratch.
 
     Checkpointed like any other change, so an accidental reset is one Ctrl+Z
@@ -1004,15 +1032,15 @@ def reset(conn=Depends(get_conn)):
     db.checkpoint(conn, "Reset to an empty plan.")
     db.reset_to_empty(conn)
     db.commit(conn)
-    return build_state(conn)
+    return state_response(conn)
 
 
 @app.post("/api/undo")
-def undo(conn=Depends(get_conn)):
+def undo(conn=Depends(get_write_conn)):
     label = db.undo(conn)
     if label is None:
         bad("There is nothing left to undo.")
-    return {**build_state(conn), "undone": label}
+    return state_response(conn, undone=label)
 
 
 # --- export ------------------------------------------------------------------
@@ -1026,7 +1054,13 @@ EXPORT_COLUMNS = ["InitiativeName", "Reference", "StartMonth", "EndMonth", "Dead
 FORMULA_LEADERS = ("=", "+", "-", "@", "\t", "\r")
 
 
+# Where a spreadsheet's list separator is a semicolon — most of Europe — opening
+# the file splits a name at each one, and what follows starts a cell of its own.
+INNER_FORMULA_RE = re.compile(r"""([;\t][\s"]*)(?=[=+\-@])""")
+
+
 def csv_safe(value: str) -> str:
+    value = INNER_FORMULA_RE.sub(r"\1'", value)
     return f"'{value}" if value.startswith(FORMULA_LEADERS) else value
 
 
@@ -1089,3 +1123,9 @@ def index():
 
 
 app.mount("/static", StaticFiles(directory=os.path.join(HERE, "static")), name="static")
+
+# Host allowlist, cross-site refusal and security headers. Last, so that it is
+# around everything, the framework's own error page included. See guard.py.
+# A plan served to the rest of a network is reached by a name or an address the
+# defaults do not know, and SMOLPLAN_ALLOWED_HOSTS is where that is said.
+app = guard.Guard(app, hosts=guard.allowed_hosts("SMOLPLAN_ALLOWED_HOSTS"))

@@ -10,7 +10,11 @@ answers with OverflowError rather than a miss.
 """
 
 import random
+import re
+import sqlite3
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -19,6 +23,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import db
+import engine
 
 HUGE = [2**63, 2**70, 10**30, -(2**63) - 1]
 
@@ -304,3 +309,143 @@ def test_the_invariants_survive_a_soak(client, tmp_path):
         assert conn.execute("SELECT COUNT(*) FROM undo_snapshot").fetchone()[0] <= db.UNDO_DEPTH
     finally:
         conn.close()
+
+
+# --- a small request must not cost much ----------------------------------------
+
+
+IMPORT_HEAD = "InitiativeName,Reference,StartMonth,EndMonth,SOC\n"
+JIRA_HEAD = "Summary,Issue key,Target start,Target end,Team Capacity\n"
+
+
+@pytest.mark.parametrize("csv", [
+    IMPORT_HEAD + "n,r,2027-01,2027-02,1e999990\n",
+    IMPORT_HEAD + "n,r,2027-01,2027-02,1e999999\n",
+    IMPORT_HEAD + "n,r,2027-01,2027-02," + "9" * 100_000 + "\n",
+    JIRA_HEAD + "n,r,2027-01,2027-02," + "9" * 100_000 + "x\n",
+    JIRA_HEAD + "n,r,2027-01,2027-02,Nobody: " + "9" * 100_000 + "x\n",
+    JIRA_HEAD + "n,r,2027-01,2027-02,a" + " " * 100_000 + "b\n",
+    JIRA_HEAD + "n,r,2027-01,2027-02,SOC: 1" + " " * 100_000 + "b\n",
+    ",".join(f"c{n}" for n in range(500_000)) + "\nx\n",
+    ",".join(["Team Capacity", "Summary"] * 150_000) + "\nx\n",
+], ids=["1e999990", "1e999999", "digits", "jira digits", "jira unknown team",
+        "jira spaces", "jira spaces in value", "columns", "jira columns"])
+def test_a_small_file_cannot_hold_up_the_server(client, csv):
+    """Each of these ran for between seconds and hours, and Python does one
+    thing at a time, so nothing else was answered meanwhile. They now take
+    hundredths of a second; the bound is loose so a busy machine passes."""
+    began = time.monotonic()
+    assert client.post("/api/import", json={"csv": csv}).status_code == 400
+    assert time.monotonic() - began < 5
+
+
+def test_the_converter_shares_the_number_check(client):
+    assert client.post("/api/convert", json={"text": "SOC: 1e999999"}).status_code == 400
+
+
+def test_what_is_wrong_is_counted_in_full_and_spelled_out_in_part(client):
+    """Every short month lists everything in its way, so in full the answer to
+    every later click grew with the square of the plan."""
+    team = next(t["id"] for t in client.get("/api/state").json()["teams"] if t["name"] == "SOC")
+    for n in range(engine.MAX_HOLDERS + 5):
+        reserve = client.post("/api/reserves", json={"name": f"R{n}"}).json()["reserves"][-1]["id"]
+        client.put(f"/api/reserves/{reserve}/lines",
+                   json={"team_id": team, "from_month": "2027-01", "to_month": "2027-01", "fte_h": 100})
+    state = client.post("/api/import", json={
+        "csv": IMPORT_HEAD + "Big,BIG-1,2027-01,2036-12,100\n"}).json()
+    big = next(i for i in state["initiatives"] if i["name"] == "Big")
+    assert len(big["shortfalls"]) == engine.MAX_SHORTFALLS
+    assert big["shortfall_count"] == 120
+    assert big["shortfall_teams"] == [team]
+    first = big["shortfalls"][0]
+    assert len(first["taken_by"]) == engine.MAX_HOLDERS < first["taken_by_count"]
+
+
+# --- two requests at once --------------------------------------------------------
+
+
+def test_a_write_waits_before_it_reads(client):
+    """Checks and the undo snapshot used to be read before the transaction
+    opened, so another request could land in between: edits were lost, and a
+    snapshot could mix two plans and then never be put back."""
+    holder, waiter = db.connect(), db.connect()
+    try:
+        db.begin_write(holder)
+        waiter.execute("PRAGMA busy_timeout = 50")
+        for act in (lambda: db.checkpoint(waiter, "x"), lambda: db.undo(waiter)):
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                act()
+    finally:
+        holder.close()
+        waiter.close()
+
+
+def test_every_route_that_changes_something_takes_the_lock_first():
+    source = (Path(__file__).resolve().parents[1] / "app.py").read_text()
+    routes = re.split(r"(?m)^(?=@app\.)", source)[1:]
+    writes = [r for r in routes
+              if re.match(r"@app\.(post|put|patch|delete)\(", r) and '"/api/convert"' not in r]
+    assert len(writes) >= 17
+    for route in writes:
+        assert "conn=Depends(get_write_conn)" in route, route.splitlines()[0]
+
+
+def test_a_refused_write_leaves_no_lock_and_no_checkpoint(client):
+    before = client.get("/api/state").json()["undo"]
+    assert client.put("/api/settings", json={"current_month": "nonsense"}).status_code == 400
+    assert client.get("/api/state").json()["undo"] == before
+    assert client.post("/api/teams", json={"name": "After"}).status_code == 200
+
+
+def test_edits_made_at_the_same_moment_are_undone_one_at_a_time(client):
+    """Two people editing at once: one Ctrl+Z took back both."""
+    ids = [i["id"] for i in client.get("/api/state").json()["initiatives"]][:2]
+    owners = lambda: {i["owner"] for i in client.get("/api/state").json()["initiatives"]} - {""}
+    for _ in range(15):
+        with ThreadPoolExecutor(2) as pool:
+            codes = list(pool.map(
+                lambda i: client.patch(f"/api/initiatives/{i}", json={"owner": f"o{i}"}).status_code, ids))
+        assert codes == [200, 200] and len(owners()) == 2
+        assert client.post("/api/undo").status_code == 200
+        assert len(owners()) == 1
+        assert client.post("/api/undo").status_code == 200
+        assert owners() == set()
+
+
+# --- the end of the calendar -------------------------------------------------------
+
+
+def test_a_start_cannot_carry_the_end_past_the_last_month(client):
+    created = client.post("/api/initiatives", json={
+        "name": "Long", "start_month": "2027-06", "end_month": "2028-05"}).json()
+    target = created["created_id"]
+    response = client.patch(f"/api/initiatives/{target}", json={"start_month": "2099-12"})
+    assert response.status_code == 400
+    assert "Dec 2099" in response.json()["detail"]
+    assert client.patch(f"/api/initiatives/{target}",
+                        json={"start_month": "2099-01"}).status_code == 200
+
+
+def test_a_plan_that_already_ends_past_it_can_still_be_worked_on(client):
+    """Such an end could be stored before the check above existed."""
+    target = client.post("/api/initiatives", json={
+        "name": "Long", "start_month": "2099-01", "end_month": "2099-12"}).json()["created_id"]
+    conn = db.connect()
+    conn.execute("UPDATE initiative SET duration_m = 24 WHERE id = ?", (target,))
+    conn.commit()
+    conn.close()
+    team = client.get("/api/state").json()["teams"][0]["id"]
+    assert client.patch(f"/api/initiatives/{target}", json={"owner": "x"}).status_code == 200
+    response = client.put(f"/api/initiatives/{target}/demand",
+                          json={"lines": [{"team_id": team, "offset": 30, "fte_h": 1}]})
+    assert response.status_code == 400 and "Dec 2100" in response.json()["detail"]
+    assert client.patch(f"/api/initiatives/{target}", json={"end_month": "2099-06"}).status_code == 200
+
+
+@pytest.mark.parametrize("month", ["20\uff12\uff17-01", "2\u0660\u0662\u0667-01", "2027-0\u0967"])
+def test_a_month_is_written_in_plain_digits(client, month):
+    """`\\d` matches the digits of every script."""
+    assert client.post("/api/initiatives", json={"name": "X", "start_month": month}).status_code == 400
+    for cell in (month, month + "-01", "01/01/20\uff12\uff17"):
+        assert client.post("/api/import", json={
+            "csv": IMPORT_HEAD + f"n,r,{cell},2027-12,1\n"}).status_code == 400

@@ -340,9 +340,61 @@ def test_scripts_without_browser_headers_still_work(client):
     assert client.post("/api/undo").status_code == 200
 
 
-def test_reads_are_not_subject_to_the_origin_check(client):
-    assert client.get("/api/state", headers=CROSS_SITE_FETCH).status_code == 200
-    assert client.get("/api/export.csv", headers=CROSS_SITE_FETCH).status_code == 200
+READS = ['/api/state', '/api/export.csv', '/health', '/static/app.js']
+WRITE, CREATE, FIELD = '/api/undo', '/api/teams', b'name'
+BROKEN = 'load_engine_inputs'  # what the test below breaks to get a 500
+
+
+@pytest.fixture()
+def dbfile_client(client):
+    """`client`, but a crash is the 500 a browser would see."""
+    client._transport.raise_server_exceptions = False
+    return client
+
+
+def test_a_cross_site_read_is_refused_but_a_link_to_the_page_works(client):
+    """Another site cannot see the answer, but it can time it, and it can send
+    enough of them to keep the app busy. A link followed in a tab is the one
+    cross-site read with a purpose, and only to the page itself."""
+    link = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "document"}
+    for path in READS:
+        assert client.get(path, headers=CROSS_SITE_FETCH).status_code == 403, path
+        assert client.get(path, headers={"Sec-Fetch-Site": "same-site"}).status_code == 403, path
+        assert client.get(path, headers={"Sec-Fetch-Site": "same-origin"}).status_code == 200, path
+        assert client.get(path, headers={"Sec-Fetch-Site": "none"}).status_code == 200, path
+        assert client.get(path).status_code == 200, path
+        assert client.get(path, headers=link).status_code == 403, path
+    assert client.get("/", headers=link).status_code == 200
+    assert client.get("/", headers={**link, "Sec-Fetch-Dest": "iframe"}).status_code == 403
+    assert client.get("/", headers=CROSS_SITE_FETCH).status_code == 403
+
+
+def test_an_origin_that_is_not_a_url_is_refused_not_a_crash(client):
+    assert client.post(WRITE, headers={"Origin": "http://["}).status_code == 403
+
+
+@pytest.mark.parametrize("body", [b'{"%s": "\\ud800"}', b'{"%s": NaN}',
+                                  b'{"%s": ' + b"[" * 5000 + b"]" * 5000 + b"}"],
+                         ids=["half a surrogate pair", "NaN", "nested 5000 deep"])
+def test_a_body_json_cannot_repeat_is_a_refusal_not_a_crash(client, body):
+    """The refusal used to quote the input back, and could not."""
+    response = client.post(CREATE, content=body % FIELD,
+                           headers={"Content-Type": "application/json"})
+    assert response.status_code in (400, 422)
+    assert "input" not in response.text
+
+
+def test_an_unexpected_error_carries_the_security_headers_too(dbfile_client, monkeypatch):
+    """The framework answers those itself, outside anything `add_middleware`
+    adds, so the guard has to be around the framework."""
+    import db
+
+    monkeypatch.setattr(db, BROKEN, lambda *_: 1 / 0)
+    response = dbfile_client.get(READS[0])
+    assert response.status_code == 500
+    assert response.headers["x-frame-options"] == "DENY"
+    assert "default-src 'self'" in response.headers["content-security-policy"]
 
 
 @pytest.mark.parametrize("path", ["/", "/health", "/api/state", "/api/export.csv",

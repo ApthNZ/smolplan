@@ -20,6 +20,14 @@ on that machine also visits the rest of the internet.
    refused. Requests carrying neither marking are allowed, because that is
    curl, a script or the test client, and scripted access is intended.
 
+3. **Nor may a read, except opening the page.** Another site cannot see the
+   answer to a GET it sends here, but it can time it, and it can send enough of
+   them to keep the app busy. The one cross-site read with a purpose is
+   following a link to the page itself, so that is the one that is let through.
+   Browsers leave `Sec-Fetch-Site` off requests to a plain-http address that is
+   not localhost, so on such a deployment this only stops reads that carry an
+   `Origin`.
+
 Everything is decided from request headers alone, so this is a plain ASGI
 wrapper with no dependency beyond the Starlette that FastAPI already brings.
 The same file is used, byte for byte, by smoltask and smolplan.
@@ -31,17 +39,14 @@ import os
 from urllib.parse import urlsplit
 
 from starlette.datastructures import Headers
-from starlette.responses import PlainTextResponse
+from starlette.responses import JSONResponse, PlainTextResponse
 
 # Enough for the machine the app runs on, under every name a browser on it will
 # use. Anything else — a LAN address, a hostname, a reverse proxy's name — is
 # added by the person deploying it, through the environment.
 DEFAULT_HOSTS = ("localhost", "127.0.0.1", "[::1]")
 
-# The methods that cannot change anything. Everything else is a write.
-SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-
-# Sec-Fetch-Site values a legitimate write can carry: the app's own page, or
+# Sec-Fetch-Site values a legitimate request can carry: the app's own page, or
 # something the user did directly (a bookmark, the address bar). "same-site"
 # is deliberately not here — another port on the same host is same-site, and
 # that is another app.
@@ -87,9 +92,26 @@ def allowed_hosts(variable: str) -> frozenset[str]:
     return frozenset(entries or DEFAULT_HOSTS)
 
 
+async def invalid_request(_request, exc) -> JSONResponse:
+    """What is wrong with a request body, without quoting the body back.
+
+    FastAPI's own handler includes the offending `input`. That turned a refusal
+    into a 500 whenever the input was something JSON cannot carry — NaN, half a
+    surrogate pair, a list nested thousands deep — and otherwise sent back a
+    copy of however much had been posted.
+    """
+    problems = [{k: e[k] for k in ("type", "loc", "msg")} for e in exc.errors()]
+    return JSONResponse({"detail": problems}, status_code=422)
+
+
 class Guard:
-    """Host allowlist, cross-site write refusal and security headers, in that
-    order. See the module docstring for why each exists."""
+    """Host allowlist, cross-site refusal and security headers, in that order.
+    See the module docstring for why each exists.
+
+    Wrap the finished app in this rather than passing it to `add_middleware`:
+    the framework's handler for an unexpected error sits outside anything added
+    that way, so a 500 would go out without the headers.
+    """
 
     def __init__(self, app, hosts: frozenset[str]):
         self.app = app
@@ -108,7 +130,20 @@ class Guard:
             return False  # not a browser, or one too old to say: allowed
         # An Origin must name exactly the host and port this request was sent
         # to. "null" — a sandboxed frame, a file:// page — names nothing.
-        return urlsplit(origin).netloc.lower() != headers.get("host", "").lower()
+        try:
+            return urlsplit(origin).netloc.lower() != headers.get("host", "").lower()
+        except ValueError:  # "http://[" and the like: no browser sends it
+            return True
+
+    @staticmethod
+    def _opens_the_page(scope, headers: Headers) -> bool:
+        """A link on another site, followed to the front page in a tab."""
+        return (
+            scope["method"] in ("GET", "HEAD")
+            and scope["path"] == "/"
+            and headers.get("sec-fetch-mode") == "navigate"
+            and headers.get("sec-fetch-dest") == "document"
+        )
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -127,7 +162,7 @@ class Guard:
         headers = Headers(scope=scope)
         if not self._host_ok(headers.get("host", "")):
             response = PlainTextResponse("Invalid host header.", status_code=400)
-        elif scope["method"] not in SAFE_METHODS and self._cross_site(headers):
+        elif self._cross_site(headers) and not self._opens_the_page(scope, headers):
             response = PlainTextResponse("Cross-site request refused.", status_code=403)
         else:
             await self.app(scope, receive, with_headers)

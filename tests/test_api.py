@@ -668,6 +668,20 @@ def test_export_leaves_archived_initiatives_out(client):
     assert names == ["A", "C"]
 
 
+@pytest.mark.parametrize("name", ["Q3;=1+1", "Q3; =1+1", 'Q3;"=1+1"', "Q3;+1", "Q3;@x"])
+def test_export_neutralises_a_formula_after_a_semicolon(client, name):
+    """Where the list separator is a semicolon, a spreadsheet splits there."""
+    client.post("/api/initiatives", json={"name": name, "start_month": "2027-08"})
+    row = next(line for line in export_lines(client) if "Q3" in line)
+    for cell in row.split(";"):
+        assert cell.lstrip(' "')[0] not in "=+-@", row
+
+
+def test_export_leaves_an_ordinary_semicolon_alone(client):
+    client.post("/api/initiatives", json={"name": "Phase 1; Phase 2", "start_month": "2027-08"})
+    assert "Phase 1; Phase 2,,2027-08,2027-08," in export_lines(client)
+
+
 def test_export_neutralises_a_name_that_would_be_a_formula(client):
     """The file is meant to be opened in a spreadsheet, where a leading "=" is
     executed rather than displayed."""

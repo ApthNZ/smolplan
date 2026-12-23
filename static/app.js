@@ -212,7 +212,7 @@ const rangeIsNarrowed = () => visibleMonths().length < state.months.length;
 
 const teamName = (id) => (state.teams.find((t) => t.id === id) || {}).name || `Team ${id}`;
 const shortfallTeams = (initiative) =>
-  [...new Set((initiative.shortfalls || []).map((s) => s.team_id))].map(teamName).sort();
+  (initiative.shortfall_teams || []).map(teamName).sort();
 const cellAt = (teamId, month) => state.cells[`${teamId}|${month}`];
 
 // Hues chosen to stay clear of the green and red used for status.
@@ -927,6 +927,8 @@ function takenBy(shortfall) {
   const names = held.map(
     (c) => `${c.name}${c.kind === "reserve" ? " (reserve)" : ""} ${fte(c.fte_h)}`
   );
+  const unnamed = shortfall.taken_by_count - held.length;
+  if (unnamed > 0) names.push(`${unnamed} more`);
   // With no supply row there is no total to measure the holders against, and
   // "out of 0.00 supplied" reads as a team with nothing rather than as a team
   // whose figures were never entered.
@@ -946,6 +948,12 @@ function openShortfalls(initiative) {
       cause ? el("div", { class: "cause muted" }, cause) : null
     );
   });
+  // The server spells out the first of them and counts the rest.
+  const unlisted = initiative.shortfall_count - initiative.shortfalls.length;
+  if (unlisted > 0) {
+    rows.push(el("li", { class: "muted" },
+      `and ${unlisted} more, in ${shortfallTeams(initiative).join(", ")}`));
+  }
   drawer(
     el("h2", {}, initiative.name),
     el(
