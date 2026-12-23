@@ -16,9 +16,11 @@ warning at the top of the [README](README.md).
 
 ## Reporting something
 
-If you find a vulnerability, please open an issue. Given the above, "there is
-no authentication" is not a vulnerability — it is documented behaviour. Things
-that *would* be worth reporting: injection through a validated field, a path
+If you find a vulnerability, please report it privately through
+[GitHub's private vulnerability reporting](https://github.com/ApthNZ/smolplan/security/advisories/new)
+rather than in a public issue. Given the above, "there is no authentication" is
+not a vulnerability — it is documented behaviour. Things that *would* be worth
+reporting: injection through a validated field, a path
 that escapes the static directory, a crash reachable from ordinary input, or
 anything that lets a request read files it shouldn't.
 
